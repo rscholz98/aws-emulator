@@ -740,6 +740,8 @@ fn stored_metadata(
         metadata_log: Vec::new(),
         // The file this document is written to is the table's first.
         metadata_version: 0,
+        // Nothing has been written to a table that was just created.
+        snapshots: crate::state::IcebergSnapshots::default(),
     })
 }
 
@@ -779,6 +781,51 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         input: Self::Input,
         ctx: &smithy_server_runtime::OperationContext<'_>,
     ) -> Result<Self::Output, Self::Error> {
+        let (output, warehouse_location, first_metadata_file) = self.created(input, ctx)?;
+
+        // An engine writes the table's files through Amazon S3, so the location
+        // the table reports has to be one Amazon S3 serves: the bucket behind it
+        // and, when the create described the table, the metadata file its
+        // `metadataLocation` names (`crate::service::warehouse_files`). Done here,
+        // after the record is stored and with no state guard held.
+        if let Some(region) = crate::state::arn_region(&output.table_arn) {
+            crate::service::warehouse_files::provisioned(ctx, region, &warehouse_location).await;
+            if let Some((metadata_location, document)) = &first_metadata_file {
+                crate::service::warehouse_files::metadata_file_written(
+                    ctx,
+                    region,
+                    metadata_location,
+                    document,
+                )
+                .await;
+            }
+        }
+
+        Ok(output)
+    }
+}
+
+impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> CreateTable<Eng> {
+    /// Create the table's record: everything `CreateTable` decides and stores.
+    ///
+    /// Answers the operation's output beside what the table's warehouse location
+    /// is to hold in Amazon S3 from the start — the location itself and, when the
+    /// create described the table, its first metadata file (its location and the
+    /// document) — which [`smithy_server_runtime::Operation::handle`] writes once
+    /// this has returned and its state guard is released.
+    #[allow(clippy::type_complexity)]
+    fn created(
+        &self,
+        input: CreateTableInput,
+        ctx: &smithy_server_runtime::OperationContext<'_>,
+    ) -> Result<
+        (
+            CreateTableOutput,
+            String,
+            Option<(String, ::serde_json::Value)>,
+        ),
+        CreateTableError,
+    > {
         use crate::state::{OpenTableFormat, Table, TableLocation, TableType};
 
         let state = crate::state::service_state(&*self.engine).ok_or_else(|| {
@@ -1029,6 +1076,14 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             table_arn: stored.table_arn.clone(),
             version_token: stored.version_token.clone(),
         };
+        // What the table's warehouse location holds in Amazon S3 from the start:
+        // the location itself and, when the create described the table, the
+        // metadata file its `metadataLocation` names.
+        let warehouse_location = stored.warehouse_location.clone();
+        let first_metadata_file = stored
+            .metadata_location
+            .clone()
+            .zip(stored.iceberg.as_ref().map(|metadata| metadata.document()));
         // The lock covers the state change only; everything below is owned.
         drop(store);
 
@@ -1037,13 +1092,13 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // encryption configuration.
         ::tracing::info!(
             target: crate::state::AUDIT_TARGET,
-            operation = Self::NAME,
+            operation = <Self as smithy_server_runtime::Operation>::NAME,
             caller = ?crate::state::request_caller(ctx.parts()),
             table_id = ?table_id,
             outcome = "created",
             "table created",
         );
 
-        Ok(output)
+        Ok((output, warehouse_location, first_metadata_file))
     }
 }

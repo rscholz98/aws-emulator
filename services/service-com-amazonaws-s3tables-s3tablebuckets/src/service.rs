@@ -90,6 +90,11 @@ mod maintenance_type;
 /// path space the model binds no operation to.
 mod iceberg_rest;
 
+/// The Amazon S3 side of a table's warehouse location: the bucket behind it and
+/// the metadata files written there. Reached from the operations that create,
+/// commit to and drop a table.
+pub(crate) mod warehouse_files;
+
 /// The name members this service resolves against stored state rather than
 /// format-checks — the lookup keys, as opposed to the names a create or a
 /// rename gives a resource.
@@ -884,10 +889,60 @@ mod tests {
             ),
             (
                 "a table method the catalog does not serve",
-                "DELETE",
+                "PUT",
                 format!("/iceberg/v1/{warehouse}/namespaces/{NAMESPACE}/tables/{TABLE}"),
                 iceberg_rest::Decided {
                     operation: "GetTable",
+                    table_bucket_arn: warehouse.to_string(),
+                    table: table(),
+                },
+            ),
+            (
+                "a metrics report about a table",
+                "POST",
+                format!("/iceberg/v1/{warehouse}/namespaces/{NAMESPACE}/tables/{TABLE}/metrics"),
+                iceberg_rest::Decided {
+                    operation: "GetTable",
+                    table_bucket_arn: warehouse.to_string(),
+                    table: table(),
+                },
+            ),
+            (
+                "the create of a namespace",
+                "POST",
+                format!("/iceberg/v1/{warehouse}/namespaces"),
+                iceberg_rest::Decided {
+                    operation: "CreateNamespace",
+                    table_bucket_arn: warehouse.to_string(),
+                    table: None,
+                },
+            ),
+            (
+                "the drop of a namespace",
+                "DELETE",
+                format!("/iceberg/v1/{warehouse}/namespaces/{NAMESPACE}"),
+                iceberg_rest::Decided {
+                    operation: "DeleteNamespace",
+                    table_bucket_arn: warehouse.to_string(),
+                    table: None,
+                },
+            ),
+            (
+                "the create of a table",
+                "POST",
+                format!("/iceberg/v1/{warehouse}/namespaces/{NAMESPACE}/tables"),
+                iceberg_rest::Decided {
+                    operation: "CreateTable",
+                    table_bucket_arn: warehouse.to_string(),
+                    table: None,
+                },
+            ),
+            (
+                "the drop of a table",
+                "DELETE",
+                format!("/iceberg/v1/{warehouse}/namespaces/{NAMESPACE}/tables/{TABLE}"),
+                iceberg_rest::Decided {
+                    operation: "DeleteTable",
                     table_bucket_arn: warehouse.to_string(),
                     table: table(),
                 },

@@ -23,7 +23,8 @@
 //!
 //! # What is served
 //!
-//! The DISCOVERY endpoints a client finds the warehouse, its namespaces and a
+//! The PROVISIONING endpoints a client creates and drops a namespace or a table
+//! through ([`provisioning`]), the DISCOVERY endpoints a client finds the warehouse, its namespaces and a
 //! namespace's tables through ([`discovery`]), and the table endpoint of the
 //! catalog,
 //! `/iceberg/v1/{prefix}/namespaces/{namespace}/tables/{table}`, where `prefix`
@@ -34,6 +35,16 @@
 //! * `HEAD` answers whether the table exists;
 //! * `POST` commits updates to the table's metadata, under the requirements the
 //!   commit states, and answers with the committed document.
+//!
+//! # The table's files
+//!
+//! The catalog RECORDS a table; the engine reads and writes the table's files
+//! itself, through Amazon S3, under the table's warehouse location. So that
+//! location is a bucket Amazon S3 serves, and every metadata document the catalog
+//! writes — the create's and each commit's — is stored there under the key the
+//! answer names as `metadata-location` ([`crate::service::warehouse_files`]). A
+//! commit may therefore state a SNAPSHOT: the manifest list it names is a file
+//! the engine wrote into that bucket before committing.
 //!
 //! Every answer is projected from the SAME records the control-plane handlers
 //! read and write ([`crate::state::Table`] and its
@@ -60,6 +71,10 @@ use smithy_server_runtime::{BoxFuture, ErasedOperation, OperationContext, Servic
 /// namespaces in it and the tables in one namespace.
 mod discovery;
 
+/// The endpoints that create and drop a namespace or a table, each served by the
+/// modelled operation that owns the record.
+mod provisioning;
+
 use crate::state::{
     IcebergPartitionFieldRecord, IcebergPartitionSpecRecord, IcebergSortFieldRecord,
     IcebergSortOrderRecord, MetadataRequirement, MetadataUpdate, Table,
@@ -80,6 +95,10 @@ const NAMESPACES_SEGMENT: &str = "namespaces";
 
 /// The path segment that opens a namespace's tables.
 const TABLES_SEGMENT: &str = "tables";
+
+/// The path segment beneath a table that an engine reports a scan's or a
+/// commit's metrics to.
+const METRICS_SEGMENT: &str = "metrics";
 
 /// The media type the catalog's documents travel as.
 const JSON_CONTENT_TYPE: &str = "application/json";
@@ -132,9 +151,10 @@ pub(crate) enum TableEndpoint {
     Exists,
     /// Commit updates to the table's metadata.
     Commit,
-    /// A method of the table endpoint this catalog does not serve — the drop of
-    /// a table, say. The endpoint IS this service's, so the request is answered
-    /// as unserved rather than as a table that does not exist.
+    /// A method of the table endpoint this catalog does not serve. The endpoint
+    /// IS this service's, so the request is answered as unserved rather than as
+    /// a table that does not exist. (The drop of a table is served, by
+    /// [`provisioning`].)
     Unserved,
 }
 
@@ -183,11 +203,42 @@ pub(crate) fn catalog_request_of(method: &str, uri: &str) -> Option<CatalogReque
     })
 }
 
+/// The table a metrics report (`POST .../tables/{table}/metrics`) is made for,
+/// or `None` when `method` and `uri` address another endpoint.
+///
+/// An engine reports what a scan read and what a commit wrote to this endpoint
+/// after the fact (Iceberg's `RESTMetricsReporter`); the report changes nothing
+/// the catalog serves, so it is accepted and kept nowhere.
+fn metrics_report_of(method: &str, uri: &str) -> Option<CatalogRequest> {
+    if method != "POST" {
+        return None;
+    }
+    let path = ::service_common::request_path(uri);
+    let segments: Vec<&str> = path.strip_prefix(CATALOG_PREFIX)?.split('/').collect();
+    let [prefix, namespaces, namespace, tables, table, metrics] = segments.as_slice() else {
+        return None;
+    };
+    if *namespaces != NAMESPACES_SEGMENT || *tables != TABLES_SEGMENT || *metrics != METRICS_SEGMENT
+    {
+        return None;
+    }
+    let decoded = |segment: &str| ::service_common::percent_decode_path_label(segment);
+    Some(CatalogRequest {
+        table_bucket_arn: decoded(prefix),
+        namespace: decoded(namespace),
+        table: decoded(table),
+        endpoint: TableEndpoint::Exists,
+    })
+}
+
 /// Whether `method` and `uri` address an endpoint of this catalog at all — the
 /// one question [`crate::service::EmulatedService::override_operation`] asks,
 /// since the model binds no operation to any of these paths.
 pub(crate) fn serves(method: &str, uri: &str) -> bool {
-    catalog_request_of(method, uri).is_some() || discovery::request_of(method, uri).is_some()
+    catalog_request_of(method, uri).is_some()
+        || metrics_report_of(method, uri).is_some()
+        || discovery::request_of(method, uri).is_some()
+        || provisioning::request_of(method, uri).is_some()
 }
 
 /// The Iceberg REST catalog as an operation the router can run: author-written,
@@ -238,6 +289,23 @@ impl<Eng: Send + Sync + 'static> ErasedOperation for IcebergCatalog<Eng> {
             if let Some(discovery) = discovery::request_of(req.method(), req.uri()) {
                 return self.discover(&discovery);
             }
+            // Asked before the table endpoint: the drop of a table is a method of
+            // the table's own path.
+            if let Some(provisioning) = provisioning::request_of(req.method(), req.uri()) {
+                return self.provision(provisioning, req, ctx).await;
+            }
+            // A metrics report about a table this catalog holds is accepted, and
+            // one about a table it does not hold is answered as such.
+            if let Some(report) = metrics_report_of(req.method(), req.uri()) {
+                let Some(state) = crate::state::service_state(&*self.engine) else {
+                    return error(503, "ServiceUnavailableException", STORE_UNAVAILABLE);
+                };
+                let store = state.lock();
+                return match resolve(&store, &report) {
+                    Ok(_) => empty(204),
+                    Err(refusal) => *refusal,
+                };
+            }
             let Some(request) = catalog_request_of(req.method(), req.uri()) else {
                 return error(
                     404,
@@ -248,7 +316,25 @@ impl<Eng: Send + Sync + 'static> ErasedOperation for IcebergCatalog<Eng> {
             match request.endpoint {
                 TableEndpoint::Load => self.load_table(&request),
                 TableEndpoint::Exists => self.table_exists(&request),
-                TableEndpoint::Commit => self.commit(req, ctx, &request),
+                TableEndpoint::Commit => {
+                    let mut written = None;
+                    let response = self.commit(req, ctx, &request, &mut written);
+                    // The metadata file the commit named, written to the table's
+                    // warehouse location now that the commit's state guard is
+                    // released.
+                    if let Some(MetadataFile {
+                        region,
+                        location,
+                        document,
+                    }) = written
+                    {
+                        crate::service::warehouse_files::metadata_file_written(
+                            ctx, &region, &location, &document,
+                        )
+                        .await;
+                    }
+                    response
+                }
                 // The endpoint is served; this METHOD of it is not, so the
                 // answer says so rather than reporting the table as absent.
                 TableEndpoint::Unserved => error(
@@ -377,11 +463,17 @@ impl<Eng: Send + Sync + 'static> IcebergCatalog<Eng> {
     /// it ([`IcebergTableMetadata::committed`]), and only a copy that was built
     /// whole is stored — under a new metadata file and a new version token, so a
     /// caller can tell the table changed.
+    ///
+    /// `written` is set to the metadata file a commit that changed the table
+    /// named, for the caller to write to the table's warehouse location once
+    /// this has returned: that write awaits Amazon S3, and this holds the state
+    /// guard.
     fn commit(
         &self,
         req: &RtRequest,
         ctx: &OperationContext<'_>,
         request: &CatalogRequest,
+        written: &mut Option<MetadataFile>,
     ) -> RtResponse {
         let Some(body) = req.body().bytes() else {
             return error(500, "InternalServerErrorException", UNREADABLE_BODY);
@@ -494,6 +586,12 @@ impl<Eng: Send + Sync + 'static> IcebergCatalog<Eng> {
             "iceberg table metadata committed",
         );
 
+        *written = crate::state::arn_region(&table_arn).map(|region| MetadataFile {
+            region: region.to_string(),
+            location: metadata_location.clone(),
+            document: document.clone(),
+        });
+
         let mut members = Map::new();
         members.insert(
             "metadata-location".to_string(),
@@ -502,6 +600,14 @@ impl<Eng: Send + Sync + 'static> IcebergCatalog<Eng> {
         members.insert("metadata".to_string(), document);
         json(200, &Value::Object(members))
     }
+}
+
+/// A metadata file a commit named and has yet to write to the table's warehouse
+/// location: the Region the table lives in, the file's location and the document.
+struct MetadataFile {
+    region: String,
+    location: String,
+    document: Value,
 }
 
 /// What the catalog says when this service's store is not reachable.
@@ -529,6 +635,19 @@ fn resolve<'s>(
     store: &'s crate::state::ComAmazonawsS3tablesS3tablebucketsState,
     request: &CatalogRequest,
 ) -> Result<&'s Table, Refusal> {
+    // A namespace of more than one level is one this service cannot hold, so the
+    // TABLE it names is absent — and that is the class an Iceberg client reads it
+    // as: `<namespace>.<table>.<metadata table>` (`orders.snapshots`, say) is first
+    // loaded as the table `<metadata table>` in the namespace `<namespace>.<table>`,
+    // and only a `NoSuchTableException` lets the client fall back to the metadata
+    // table of `<namespace>.<table>`.
+    if request.namespace.contains(NAMESPACE_SEPARATOR) {
+        return Err(refused(
+            404,
+            "NoSuchTableException",
+            &format!("Table does not exist: {}", qualified(request)),
+        ));
+    }
     let namespace = store
         .table_buckets
         .get(&request.table_bucket_arn)
@@ -621,21 +740,14 @@ fn requirements_of(document: &Value) -> Result<Vec<MetadataRequirement>, Refusal
 /// The updates a commit asks for, or the refusal for one this catalog does not
 /// apply.
 ///
-/// An update that commits a SNAPSHOT names data files, and this emulator serves
-/// no Iceberg data plane that could have written any, so it is answered as
-/// unserved rather than recorded as if it had happened.
+/// An update that commits a SNAPSHOT is applied: the files it names are the ones
+/// the engine wrote into the table's warehouse location before committing.
 fn updates_of(document: &Value) -> Result<Vec<MetadataUpdate>, Refusal> {
     /// The updates of the Iceberg REST catalog specification this catalog does
-    /// not apply: the ones that commit a snapshot, a snapshot reference or a
-    /// statistics file for one — all of which name data files only a data plane
-    /// writes — and the ones that remove part of a table's metadata history or
-    /// turn on a table feature this catalog does not keep.
+    /// not apply: the ones that record a statistics file for a snapshot, and the
+    /// ones that remove part of a table's metadata history or turn on a table
+    /// feature this catalog does not keep.
     const UNSERVED_UPDATES: &[&str] = &[
-        "add-snapshot",
-        "set-snapshot-ref",
-        "remove-snapshots",
-        "remove-snapshot-ref",
-        "remove-snapshot",
         "set-statistics",
         "remove-statistics",
         "set-partition-statistics",
@@ -733,6 +845,44 @@ fn updates_of(document: &Value) -> Result<Vec<MetadataUpdate>, Refusal> {
                         .collect(),
                 )
             }
+            "add-snapshot" => MetadataUpdate::AddSnapshot(
+                stated
+                    .get("snapshot")
+                    .filter(|snapshot| snapshot.is_object())
+                    .cloned()
+                    .ok_or_else(|| missing(action, "snapshot"))?,
+            ),
+            "set-snapshot-ref" => {
+                let name = text(stated, "ref-name").ok_or_else(|| missing(action, "ref-name"))?;
+                // The reference is every member of the update but the two that
+                // say which update it is and which reference it sets.
+                let reference: Map<String, Value> = stated
+                    .as_object()
+                    .into_iter()
+                    .flatten()
+                    .filter(|(member, _)| member.as_str() != "action" && member.as_str() != "ref-name")
+                    .map(|(member, value)| (member.clone(), value.clone()))
+                    .collect();
+                if reference.get("snapshot-id").and_then(Value::as_i64).is_none() {
+                    return Err(missing(action, "snapshot-id"));
+                }
+                MetadataUpdate::SetSnapshotRef {
+                    name,
+                    reference: Value::Object(reference),
+                }
+            }
+            "remove-snapshots" => {
+                let snapshot_ids = stated
+                    .get("snapshot-ids")
+                    .and_then(Value::as_array)
+                    .ok_or_else(|| missing(action, "snapshot-ids"))?;
+                MetadataUpdate::RemoveSnapshots(
+                    snapshot_ids.iter().filter_map(Value::as_i64).collect(),
+                )
+            }
+            "remove-snapshot-ref" => MetadataUpdate::RemoveSnapshotRef(
+                text(stated, "ref-name").ok_or_else(|| missing(action, "ref-name"))?,
+            ),
             "set-location" => MetadataUpdate::SetLocation(
                 text(stated, "location").ok_or_else(|| missing(action, "location"))?,
             ),
@@ -1051,6 +1201,18 @@ pub(super) fn decided_as(method: &str, uri: &str) -> Option<Decided> {
 fn governed(method: &str, uri: &str) -> Option<Governed> {
     if let Some(discovery) = discovery::request_of(method, uri) {
         return discovery.governed();
+    }
+    if let Some(provisioning) = provisioning::request_of(method, uri) {
+        return Some(provisioning.governed());
+    }
+    // A metrics report reads nothing and writes nothing of the table; it is a
+    // statement ABOUT the table, decided as a read of it.
+    if let Some(report) = metrics_report_of(method, uri) {
+        return Some(Governed {
+            operation: "GetTable",
+            table_bucket_arn: report.table_bucket_arn,
+            table: Some((report.namespace, report.table)),
+        });
     }
     let request = catalog_request_of(method, uri)?;
     Some(Governed {

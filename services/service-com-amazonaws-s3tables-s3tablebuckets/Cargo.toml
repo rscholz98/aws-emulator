@@ -42,6 +42,10 @@ apache-avro = { version = "0.17", default-features = false }
 # `iam_authorization`: the shared evaluation of a principal's policy documents against an
 # action on a resource, so every service that enforces authorization decides alike.
 service-common = { path = "../common" }
+# The Amazon S3 client types behind a table's warehouse location: the bucket this service
+# creates for it and the metadata files it writes there go through the workspace's one
+# in-process S3 client (`service_common::s3_client`), whose request types these are.
+aws-sdk-s3 = { version = "1", default-features = false }
 # The STS store, for the identity an access key id speaks for: the principal
 # `sts:GetCallerIdentity` answers for the credentials a request signed with.
 service-com-amazonaws-sts-awssecuritytokenservicev20110615 = { workspace = true }

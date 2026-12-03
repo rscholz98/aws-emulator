@@ -460,7 +460,7 @@ async fn a_commit_that_writes_no_metadata_file_logs_nothing() {
         (
             "a commit asking for an update this catalog does not serve",
             json!({
-                "updates": [{ "action": "add-snapshot", "snapshot": { "snapshot-id": 1 } }],
+                "updates": [{ "action": "set-statistics", "snapshot-id": 1, "statistics": {} }],
             }),
             501,
         ),

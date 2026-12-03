@@ -418,10 +418,19 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             {
                 return Err(not_a_directory_bucket_create());
             }
-            if let Some(end) = reserved_end(&input.bucket) {
+            // One name under a reserved suffix IS created here: the bucket behind the
+            // warehouse location of a table S3 Tables holds, which that service creates
+            // with the table so an Iceberg engine can read and write the table's files
+            // through this API ([`backs_a_table`]). Its name is the table's id under that
+            // suffix, which S3 Tables minted, so the syntax rules below — which refuse the
+            // suffix too — have nothing left to judge on it.
+            let table_warehouse = backs_a_table(&*self.engine, &input.bucket);
+            if let Some(end) = reserved_end(&input.bucket).filter(|_| !table_warehouse) {
                 return Err(reserved_bucket_name(end));
             }
-            if !::service_common::s3_bucket_name::is_well_formed(&input.bucket) {
+            if !table_warehouse
+                && !::service_common::s3_bucket_name::is_well_formed(&input.bucket)
+            {
                 return Err(invalid_bucket_name(&input.bucket));
             }
             // The NAMESPACE the name itself asks for. A general purpose bucket name of the
@@ -1022,6 +1031,22 @@ fn reserved_end(bucket: &str) -> Option<ReservedEnd> {
         .filter(|suffix| **suffix != crate::state::DIRECTORY_BUCKET_SUFFIX)
         .any(|suffix| bucket.ends_with(suffix))
         .then_some(ReservedEnd::Suffix)
+}
+
+/// Whether `bucket` is the bucket behind the warehouse location of a table S3 Tables holds.
+///
+/// A table's `warehouseLocation` is `s3://<table id>--table-s3`, and the engine that writes
+/// the table puts its data files, manifests and metadata there THROUGH AMAZON S3 — so the
+/// location is a bucket of this service, under a name whose suffix is reserved precisely so
+/// that only S3 Tables can stand one up. S3 Tables creates it when it creates the table, and
+/// the question of whether such a name is a table's is asked of the store that owns the
+/// answer (`ComAmazonawsS3tablesS3tablebucketsState::holds_warehouse_bucket`): a name under
+/// the suffix that no table stands behind stays reserved, and is refused as before.
+///
+/// `false` when the emulator is assembled with no S3 Tables store to ask.
+fn backs_a_table<Eng: Send + Sync + 'static>(engine: &Eng, bucket: &str) -> bool {
+    ::service_com_amazonaws_s3tables_s3tablebuckets::state::service_state(engine)
+        .is_some_and(|state| state.lock().holds_warehouse_bucket(bucket))
 }
 
 /// The refusal S3 answers a create that names a DIRECTORY bucket and carries no document

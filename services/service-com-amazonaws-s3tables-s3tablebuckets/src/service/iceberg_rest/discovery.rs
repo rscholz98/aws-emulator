@@ -145,9 +145,9 @@ pub(super) enum Discovery {
 /// not one of these endpoints — in which case the request is left exactly as it
 /// was, for the table endpoint or for the modelled routing table.
 ///
-/// Only the methods this catalog SERVES are claimed: a method of one of these
-/// path spaces that it does not serve (the create of a namespace, say) is left
-/// unclaimed rather than answered as if it had been considered.
+/// Only the READS are claimed here: the create and the drop of a namespace or a
+/// table are other methods of the same path spaces, served by
+/// [`super::provisioning`].
 ///
 /// Every segment is percent-decoded the way the codec that deserializes a path
 /// label decodes one, because a client addresses the warehouse by an ARN, whose

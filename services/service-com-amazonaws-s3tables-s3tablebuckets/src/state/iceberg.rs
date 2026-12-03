@@ -80,6 +80,68 @@ pub const PROPERTIES_PER_TABLE: usize = 1_000;
 pub const CREATED_TABLE_PROPERTIES: &[(&str, &str)] =
     &[("write.parquet.compression-codec", "zstd")];
 
+/// The most snapshots this emulator keeps in one table's metadata.
+///
+/// CHOSEN, not an AWS-published figure, for the reason
+/// [`METADATA_ENTRIES_PER_KIND`] states — but far above it, because a snapshot is
+/// what EVERY write to a table commits: an engine that appends in a loop commits
+/// one per append, and expires old ones (`remove-snapshots`) on its own schedule.
+pub const SNAPSHOTS_PER_TABLE: usize = 10_000;
+
+/// The reference the Iceberg table specification names a table's current
+/// snapshot by: the branch every write commits to unless it names another.
+pub const MAIN_BRANCH: &str = "main";
+
+/// The snapshots committed to a table, and the references that name them.
+///
+/// A snapshot is the state of the table after one write: it names the manifest
+/// list an engine wrote into the table's warehouse location, which in turn names
+/// the data files of that state. The engine writes those files itself, through
+/// Amazon S3; the catalog only RECORDS the snapshot the commit states, so each
+/// one is held as the document it was committed with and read back unchanged —
+/// its summary, its schema id and every member a later format version adds
+/// included.
+#[derive(Debug, Clone, PartialEq, Default)]
+pub struct IcebergSnapshots {
+    /// The snapshot documents, in the order they were committed.
+    pub snapshots: Vec<Value>,
+    /// The branches and tags of the table, each the reference document it was
+    /// set with (`snapshot-id`, `type` and the retention members).
+    pub refs: BTreeMap<String, Value>,
+    /// The snapshots [`MAIN_BRANCH`] has pointed at, oldest first, each beside
+    /// the instant it became the current one.
+    pub log: Vec<(i64, i64)>,
+    /// The highest sequence number a snapshot of the table was committed with.
+    pub last_sequence_number: i64,
+}
+
+impl IcebergSnapshots {
+    /// The id a snapshot document carries.
+    fn id_of(snapshot: &Value) -> Option<i64> {
+        snapshot.get("snapshot-id").and_then(Value::as_i64)
+    }
+
+    /// Whether the table holds a snapshot under `snapshot_id`.
+    fn holds(&self, snapshot_id: i64) -> bool {
+        self.snapshots
+            .iter()
+            .any(|snapshot| Self::id_of(snapshot) == Some(snapshot_id))
+    }
+
+    /// The snapshot the reference `name` points at, when the table has it.
+    pub fn referenced(&self, name: &str) -> Option<i64> {
+        self.refs
+            .get(name)
+            .and_then(|reference| reference.get("snapshot-id"))
+            .and_then(Value::as_i64)
+    }
+
+    /// The table's current snapshot: the one [`MAIN_BRANCH`] points at.
+    pub fn current(&self) -> Option<i64> {
+        self.referenced(MAIN_BRANCH)
+    }
+}
+
 /// One entry of a table's metadata log: a metadata file the table was described
 /// by before the current one, and when that description was last updated.
 ///
@@ -297,6 +359,9 @@ pub struct IcebergTableMetadata {
     /// The version prefix of the table's current metadata file: zero for the
     /// file the create wrote, one higher for each commit after it.
     pub metadata_version: u32,
+    /// The snapshots committed to the table and the references naming them.
+    /// Empty on a table nothing has been written to.
+    pub snapshots: IcebergSnapshots,
 }
 
 impl IcebergTableMetadata {
@@ -345,9 +410,8 @@ impl IcebergTableMetadata {
     /// The Iceberg table metadata document for this record: what a catalog read
     /// answers with, and what a commit answers with once applied.
     ///
-    /// The table holds no snapshot: this emulator serves no Iceberg data plane,
-    /// so no data file has ever been committed to the table and the document
-    /// states exactly that rather than claiming a snapshot nothing wrote.
+    /// The snapshots are the ones commits recorded ([`IcebergSnapshots`]): a
+    /// table nothing has been written to states none, and no current snapshot.
     pub fn document(&self) -> Value {
         let mut members = Map::new();
         members.insert(
@@ -359,7 +423,10 @@ impl IcebergTableMetadata {
             Value::from(self.table_uuid.clone()),
         );
         members.insert("location".to_string(), Value::from(self.location.clone()));
-        members.insert("last-sequence-number".to_string(), Value::from(0));
+        members.insert(
+            "last-sequence-number".to_string(),
+            Value::from(self.snapshots.last_sequence_number),
+        );
         members.insert(
             "last-updated-ms".to_string(),
             Value::from(self.last_updated_ms),
@@ -420,12 +487,42 @@ impl IcebergTableMetadata {
                     .collect(),
             ),
         );
-        // No snapshot has ever been committed to the table, so there is no
-        // current snapshot, no reference and no log of either.
-        members.insert("current-snapshot-id".to_string(), Value::from(-1));
-        members.insert("refs".to_string(), Value::Object(Map::new()));
-        members.insert("snapshots".to_string(), Value::Array(Vec::new()));
-        members.insert("snapshot-log".to_string(), Value::Array(Vec::new()));
+        // The current snapshot is the one the main branch points at; the
+        // specification spells "none" as -1, which is what a table nothing has
+        // been written to states.
+        members.insert(
+            "current-snapshot-id".to_string(),
+            Value::from(self.snapshots.current().unwrap_or(-1)),
+        );
+        members.insert(
+            "refs".to_string(),
+            Value::Object(
+                self.snapshots
+                    .refs
+                    .iter()
+                    .map(|(name, reference)| (name.clone(), reference.clone()))
+                    .collect(),
+            ),
+        );
+        members.insert(
+            "snapshots".to_string(),
+            Value::Array(self.snapshots.snapshots.clone()),
+        );
+        members.insert(
+            "snapshot-log".to_string(),
+            Value::Array(
+                self.snapshots
+                    .log
+                    .iter()
+                    .map(|(timestamp_ms, snapshot_id)| {
+                        let mut logged = Map::new();
+                        logged.insert("timestamp-ms".to_string(), Value::from(*timestamp_ms));
+                        logged.insert("snapshot-id".to_string(), Value::from(*snapshot_id));
+                        Value::Object(logged)
+                    })
+                    .collect(),
+            ),
+        );
         members.insert(
             "metadata-log".to_string(),
             Value::Array(
@@ -593,6 +690,93 @@ impl IcebergTableMetadata {
                         draft.properties.remove(&key);
                     }
                 }
+                MetadataUpdate::AddSnapshot(snapshot) => {
+                    let held = draft.snapshots.snapshots.len();
+                    if held >= SNAPSHOTS_PER_TABLE {
+                        return Err(format!(
+                            "Cannot add to the table metadata: it already holds the maximum \
+                             of {SNAPSHOTS_PER_TABLE} snapshots"
+                        ));
+                    }
+                    let Some(snapshot_id) = IcebergSnapshots::id_of(&snapshot) else {
+                        return Err("Cannot add snapshot: it states no snapshot-id".to_string());
+                    };
+                    if snapshot.get("manifest-list").and_then(Value::as_str).is_none() {
+                        return Err(format!(
+                            "Cannot add snapshot {snapshot_id}: it states no manifest-list"
+                        ));
+                    }
+                    if draft.snapshots.holds(snapshot_id) {
+                        return Err(format!(
+                            "Cannot add snapshot {snapshot_id}: the table already has a \
+                             snapshot with that id"
+                        ));
+                    }
+                    // A snapshot that has a parent was written AFTER it, so its
+                    // sequence number is past every one the table has seen; a
+                    // snapshot that is not is a write made against a stale view
+                    // of the table.
+                    let sequence_number = snapshot
+                        .get("sequence-number")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(0);
+                    let has_parent = snapshot
+                        .get("parent-snapshot-id")
+                        .is_some_and(|parent| !parent.is_null());
+                    if has_parent && sequence_number <= draft.snapshots.last_sequence_number {
+                        return Err(format!(
+                            "Cannot add snapshot with sequence number {sequence_number} older \
+                             than last sequence number {held}",
+                            held = draft.snapshots.last_sequence_number
+                        ));
+                    }
+                    draft.snapshots.last_sequence_number =
+                        draft.snapshots.last_sequence_number.max(sequence_number);
+                    draft.snapshots.snapshots.push(snapshot);
+                }
+                MetadataUpdate::SetSnapshotRef { name, reference } => {
+                    let Some(snapshot_id) = reference.get("snapshot-id").and_then(Value::as_i64)
+                    else {
+                        return Err(format!("Cannot set {name}: it states no snapshot-id"));
+                    };
+                    if !draft.snapshots.holds(snapshot_id) {
+                        return Err(format!(
+                            "Cannot set {name} to unknown snapshot: {snapshot_id}"
+                        ));
+                    }
+                    // The main branch is the table's current snapshot, so moving
+                    // it is what the snapshot log records.
+                    if name == MAIN_BRANCH && draft.snapshots.current() != Some(snapshot_id) {
+                        draft.snapshots.log.push((epoch_millis(at), snapshot_id));
+                    }
+                    draft.snapshots.refs.insert(name, reference);
+                }
+                MetadataUpdate::RemoveSnapshots(snapshot_ids) => {
+                    draft.snapshots.snapshots.retain(|snapshot| {
+                        IcebergSnapshots::id_of(snapshot)
+                            .is_none_or(|snapshot_id| !snapshot_ids.contains(&snapshot_id))
+                    });
+                    // A reference to a snapshot the table no longer has names
+                    // nothing, and neither does a log entry for one.
+                    draft.snapshots.refs.retain(|_, reference| {
+                        reference
+                            .get("snapshot-id")
+                            .and_then(Value::as_i64)
+                            .is_none_or(|snapshot_id| !snapshot_ids.contains(&snapshot_id))
+                    });
+                    draft
+                        .snapshots
+                        .log
+                        .retain(|(_, snapshot_id)| !snapshot_ids.contains(snapshot_id));
+                }
+                MetadataUpdate::RemoveSnapshotRef(name) => {
+                    draft.snapshots.refs.remove(&name);
+                    // Without its main branch the table has no current snapshot,
+                    // and so no history of one.
+                    if name == MAIN_BRANCH {
+                        draft.snapshots.log.clear();
+                    }
+                }
                 MetadataUpdate::SetLocation(location) => {
                     // S3 Tables owns where a table's files live: the create
                     // settles the table's warehouse location and no commit
@@ -689,17 +873,25 @@ impl IcebergTableMetadata {
                     ))
                 }
             }
-            // The table holds no snapshot (nothing has ever written a data file
-            // to it), so a requirement that a reference point at one cannot be
-            // satisfied, and one that requires the reference to be absent is.
+            // The reference points at the snapshot the commit was prepared
+            // against — or, for a requirement that names none, does not exist —
+            // else another write moved it first.
             MetadataRequirement::AssertRefSnapshotId {
                 reference,
                 snapshot_id,
-            } => match snapshot_id {
-                None => Ok(()),
-                Some(snapshot_id) => Err(format!(
+            } => match (snapshot_id, self.snapshots.referenced(reference)) {
+                (None, None) => Ok(()),
+                (Some(expected), Some(held)) if *expected == held => Ok(()),
+                (None, Some(_)) => Err(format!(
+                    "Requirement failed: branch or tag {reference} was created concurrently"
+                )),
+                (Some(expected), None) => Err(format!(
                     "Requirement failed: branch or tag {reference} is missing, expected \
-                     {snapshot_id}"
+                     {expected}"
+                )),
+                (Some(expected), Some(held)) => Err(format!(
+                    "Requirement failed: branch or tag {reference} has changed: expected id \
+                     {expected} != {held}"
                 )),
             },
         }
@@ -760,9 +952,9 @@ fn bounded(held: usize, kind: &str) -> Result<(), String> {
 ///
 /// The variants are the metadata updates of the Iceberg REST catalog
 /// specification this catalog applies. The updates that commit a SNAPSHOT are
-/// not among them: a snapshot names data files, and this emulator serves no
-/// Iceberg data plane that could have written any, so such a commit is refused
-/// as unserved rather than recorded as if it had happened.
+/// among them: the engine writes the snapshot's manifest list and data files
+/// into the table's warehouse location itself, and the commit records the
+/// snapshot that names them ([`IcebergSnapshots`]).
 #[derive(Debug, Clone, PartialEq)]
 pub enum MetadataUpdate {
     AssignUuid(String),
@@ -775,6 +967,13 @@ pub enum MetadataUpdate {
     SetDefaultSortOrder(i32),
     SetProperties(BTreeMap<String, String>),
     RemoveProperties(Vec<String>),
+    /// The snapshot document a write commits.
+    AddSnapshot(Value),
+    /// Point the branch or tag `name` at a snapshot: `reference` is the
+    /// reference document (`snapshot-id`, `type` and the retention members).
+    SetSnapshotRef { name: String, reference: Value },
+    RemoveSnapshots(Vec<i64>),
+    RemoveSnapshotRef(String),
     /// The location the commit states the table's files live under, which the
     /// service owns: a commit may restate it and may not change it.
     SetLocation(String),

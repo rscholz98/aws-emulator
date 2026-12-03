@@ -1431,6 +1431,22 @@ impl ComAmazonawsS3tablesS3tablebucketsState {
             .flat_map(|bucket| bucket.namespaces.values())
     }
 
+    /// Whether `bucket` is the Amazon S3 bucket behind the warehouse location of
+    /// a table this store holds ([`warehouse_location`]).
+    ///
+    /// What Amazon S3 asks before it creates a bucket under a name ending in
+    /// [`WAREHOUSE_BUCKET_SUFFIX`]: the suffix is reserved to S3 Tables, so such a
+    /// bucket exists only for a table that does.
+    pub fn holds_warehouse_bucket(&self, bucket: &str) -> bool {
+        let Some(table_id) = bucket.strip_suffix(WAREHOUSE_BUCKET_SUFFIX) else {
+            return false;
+        };
+        // A table's id is the last segment of its ARN ([`table_arn`]).
+        self.tables_by_arn
+            .keys()
+            .any(|table_arn| table_arn.rsplit('/').next() == Some(table_id))
+    }
+
     /// The table `table_arn` names, resolved through the ARN index.
     pub fn table_by_arn(&self, table_arn: &str) -> Option<&Table> {
         let location = self.tables_by_arn.get(table_arn)?;
@@ -1637,10 +1653,15 @@ pub fn table_arn(table_bucket_arn: &str, table_id: &str) -> String {
     format!("{table_bucket_arn}/table/{table_id}")
 }
 
+/// The suffix the bucket behind a table's warehouse location carries after the
+/// table's id — a suffix Amazon S3 reserves to S3 Tables, so no caller's own
+/// bucket can take such a name.
+pub const WAREHOUSE_BUCKET_SUFFIX: &str = "--table-s3";
+
 /// The warehouse location of a table: the S3 location its data and metadata are
 /// written under, named for the table's own id.
 pub fn warehouse_location(table_id: &str) -> String {
-    format!("s3://{table_id}--table-s3")
+    format!("s3://{table_id}{WAREHOUSE_BUCKET_SUFFIX}")
 }
 
 /// The location of a table's metadata file, under its warehouse location.

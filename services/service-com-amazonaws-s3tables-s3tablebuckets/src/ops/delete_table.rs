@@ -178,6 +178,30 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         input: Self::Input,
         ctx: &smithy_server_runtime::OperationContext<'_>,
     ) -> Result<Self::Output, Self::Error> {
+        let (table_arn, warehouse_location) = self.deleted(input, ctx)?;
+
+        // The table's files go with the table: the bucket behind its warehouse
+        // location is emptied and deleted (`crate::service::warehouse_files`).
+        // Done here, after the record is gone and with no state guard held.
+        if let Some(region) = crate::state::arn_region(&table_arn) {
+            crate::service::warehouse_files::removed(ctx, region, &warehouse_location).await;
+        }
+
+        Ok(DeleteTableOutput)
+    }
+}
+
+impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> DeleteTable<Eng> {
+    /// Delete the table's record: everything `DeleteTable` decides and removes.
+    ///
+    /// Answers the ARN and the warehouse location of the table it deleted, which
+    /// [`smithy_server_runtime::Operation::handle`] removes the files of once
+    /// this has returned and its state guard is released.
+    fn deleted(
+        &self,
+        input: DeleteTableInput,
+        ctx: &smithy_server_runtime::OperationContext<'_>,
+    ) -> Result<(String, String), DeleteTableError> {
         let state = crate::state::service_state(&*self.engine).ok_or_else(|| {
             DeleteTableErrorModeled::InternalServerErrorException(InternalServerErrorException {
                 message: Some("the S3 Tables table bucket store is unavailable".to_string()),
@@ -214,6 +238,7 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         }
 
         let table_arn = table.table_arn.clone();
+        let warehouse_location = table.warehouse_location.clone();
         namespace.tables.remove(&input.name);
         // The ARN index only ever holds live tables, so the entry goes with the
         // record: a `tableArn` that named this table resolves to nothing now.
@@ -225,12 +250,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
         // outcome. Metadata only.
         ::tracing::info!(
             target: crate::state::AUDIT_TARGET,
-            operation = Self::NAME,
+            operation = <Self as smithy_server_runtime::Operation>::NAME,
             caller = ?crate::state::request_caller(ctx.parts()),
             outcome = "deleted",
             "table deleted",
         );
 
-        Ok(DeleteTableOutput)
+        Ok((table_arn, warehouse_location))
     }
 }

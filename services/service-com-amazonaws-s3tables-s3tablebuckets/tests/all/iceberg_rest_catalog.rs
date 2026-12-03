@@ -764,9 +764,9 @@ async fn a_commit_this_catalog_cannot_apply_is_refused_as_what_it_is() {
             "BadRequestException",
         ),
         (
-            "a commit of a snapshot, which no data plane of this emulator wrote",
+            "a commit of a statistics file, which this catalog does not keep",
             json!({ "updates": [
-                { "action": "add-snapshot", "snapshot": { "snapshot-id": 1 } },
+                { "action": "set-statistics", "snapshot-id": 1, "statistics": {} },
             ]}),
             501,
             "NotImplementedException",
@@ -952,15 +952,16 @@ async fn a_catalog_path_the_service_does_not_serve_is_left_to_the_model() {
     let emulator = Emulator::new();
     let region = "us-east-1";
 
-    // The catalog endpoints this service serves are the TABLE endpoint and the
+    // The catalog endpoints this service serves are the TABLE endpoint, the
     // discovery endpoints beside it (`tests/all/iceberg_rest_discovery.rs`
-    // pins those); a path beneath `/iceberg/v1` that is neither is not claimed
-    // here, so it is answered the way the emulator answers a route no operation
-    // serves.
+    // pins those) and the ones that create and drop a namespace or a table
+    // (`tests/all/iceberg_rest_writes.rs`); a path beneath `/iceberg/v1` that is
+    // none of them is not claimed here, so it is answered the way the emulator
+    // answers a route no operation serves.
     for case in [
-        // A namespace's path space is served for the methods this catalog
-        // answers; the CREATE of a namespace is not one of them.
-        ("POST", "/iceberg/v1/arn%3Aaws%3As3tables%3Aus-east-1%3A000000000000%3Abucket%2Fb/namespaces"),
+        // A method of a namespace's path this catalog does not serve: a
+        // namespace of this service carries no properties to update.
+        ("PUT", "/iceberg/v1/arn%3Aaws%3As3tables%3Aus-east-1%3A000000000000%3Abucket%2Fb/namespaces/ns"),
         // A path space of the catalog this service serves nothing of at all.
         ("GET", "/iceberg/v1/arn%3Aaws%3As3tables%3Aus-east-1%3A000000000000%3Abucket%2Fb/transactions/commit"),
     ] {
@@ -993,7 +994,7 @@ async fn a_catalog_path_the_service_does_not_serve_is_left_to_the_model() {
 
     // A method of that endpoint this catalog does not serve says so, rather
     // than reporting the table it names as absent.
-    let unserved = emulator.call("DELETE", &path, region, None).await;
+    let unserved = emulator.call("PUT", &path, region, None).await;
     assert_eq!(
         unserved.status, 501,
         "case {path:?}: an unserved method of the table endpoint must say so, got {status} {body}",
