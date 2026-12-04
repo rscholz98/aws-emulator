@@ -423,8 +423,12 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // with the table so an Iceberg engine can read and write the table's files
             // through this API ([`backs_a_table`]). Its name is the table's id under that
             // suffix, which S3 Tables minted, so the syntax rules below — which refuse the
-            // suffix too — have nothing left to judge on it.
-            let table_warehouse = backs_a_table(&*self.engine, &input.bucket);
+            // suffix too — have nothing left to judge on it. Only S3 Tables may create it:
+            // the table's id is no secret (it ends the table's ARN), so a CLIENT asking for
+            // the name is refused as before, whatever table stands behind it
+            // ([`made_in_process`]).
+            let table_warehouse =
+                made_in_process(ctx) && backs_a_table(&*self.engine, &input.bucket);
             if let Some(end) = reserved_end(&input.bucket).filter(|_| !table_warehouse) {
                 return Err(reserved_bucket_name(end));
             }
@@ -1031,6 +1035,22 @@ fn reserved_end(bucket: &str) -> Option<ReservedEnd> {
         .filter(|suffix| **suffix != crate::state::DIRECTORY_BUCKET_SUFFIX)
         .any(|suffix| bucket.ends_with(suffix))
         .then_some(ReservedEnd::Suffix)
+}
+
+/// Whether this request is one another emulated service made over the in-process transport
+/// (`OperationContext::callback`) — the call S3 Tables makes for a table's warehouse bucket
+/// (`service_common::s3_client::s3_client`) — rather than a client's.
+///
+/// The signal is the [`smithy_server_runtime::CallbackRecursionDepth`] request EXTENSION, which
+/// that transport stamps on every call it carries. An HTTP extension never travels over the
+/// wire, so no client request sets it, whatever it is signed with: the account's own credential
+/// included, which is the identity a client holds when request authentication is on. The same
+/// signal tells an internal publication from a client's in EventBridge `PutEvents`.
+fn made_in_process(ctx: &::smithy_server_runtime::OperationContext<'_>) -> bool {
+    ctx.parts()
+        .extensions
+        .get::<::smithy_server_runtime::CallbackRecursionDepth>()
+        .is_some()
 }
 
 /// Whether `bucket` is the bucket behind the warehouse location of a table S3 Tables holds.
