@@ -70,7 +70,16 @@ pub(crate) async fn provisioned(ctx: &OperationContext<'_>, region: &str, wareho
                 .build(),
         );
     }
-    if let Err(error) = create.send().await {
+    // The marker Amazon S3 requires before it creates a bucket under the suffix
+    // S3 Tables reserves ([`crate::state::WarehouseBucketProvisioning`]).
+    let created = create
+        .customize()
+        .mutate_request(|request| {
+            request.add_extension(crate::state::WarehouseBucketProvisioning);
+        })
+        .send()
+        .await;
+    if let Err(error) = created {
         let held = error
             .as_service_error()
             .is_some_and(|error| error.is_bucket_already_owned_by_you());

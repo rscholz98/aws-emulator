@@ -426,9 +426,9 @@ impl<Eng: ::std::marker::Send + ::std::marker::Sync + 'static> smithy_server_run
             // suffix too — have nothing left to judge on it. Only S3 Tables may create it:
             // the table's id is no secret (it ends the table's ARN), so a CLIENT asking for
             // the name is refused as before, whatever table stands behind it
-            // ([`made_in_process`]).
+            // ([`made_by_s3_tables`]).
             let table_warehouse =
-                made_in_process(ctx) && backs_a_table(&*self.engine, &input.bucket);
+                made_by_s3_tables(ctx) && backs_a_table(&*self.engine, &input.bucket);
             if let Some(end) = reserved_end(&input.bucket).filter(|_| !table_warehouse) {
                 return Err(reserved_bucket_name(end));
             }
@@ -1037,19 +1037,18 @@ fn reserved_end(bucket: &str) -> Option<ReservedEnd> {
         .then_some(ReservedEnd::Suffix)
 }
 
-/// Whether this request is one another emulated service made over the in-process transport
-/// (`OperationContext::callback`) — the call S3 Tables makes for a table's warehouse bucket
-/// (`service_common::s3_client::s3_client`) — rather than a client's.
+/// Whether this request is the call S3 Tables makes to create the bucket behind a table's
+/// warehouse location: the one request that carries the
+/// `WarehouseBucketProvisioning` request extension, which only S3 Tables attaches.
 ///
-/// The signal is the [`smithy_server_runtime::CallbackRecursionDepth`] request EXTENSION, which
-/// that transport stamps on every call it carries. An HTTP extension never travels over the
-/// wire, so no client request sets it, whatever it is signed with: the account's own credential
-/// included, which is the identity a client holds when request authentication is on. The same
-/// signal tells an internal publication from a client's in EventBridge `PutEvents`.
-fn made_in_process(ctx: &::smithy_server_runtime::OperationContext<'_>) -> bool {
+/// An HTTP extension never travels over the wire, so no client request carries it, whatever
+/// it is signed with. It is deliberately NOT "any in-process call": other services forward
+/// bucket names a CLIENT chose over the same transport (a CloudFormation `AWS::S3::Bucket`, for
+/// one), and such a call must meet the reserved suffix exactly as the client's own would.
+fn made_by_s3_tables(ctx: &::smithy_server_runtime::OperationContext<'_>) -> bool {
     ctx.parts()
         .extensions
-        .get::<::smithy_server_runtime::CallbackRecursionDepth>()
+        .get::<::service_com_amazonaws_s3tables_s3tablebuckets::state::WarehouseBucketProvisioning>()
         .is_some()
 }
 

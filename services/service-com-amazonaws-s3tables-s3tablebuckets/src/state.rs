@@ -1658,6 +1658,19 @@ pub fn table_arn(table_bucket_arn: &str, table_id: &str) -> String {
 /// bucket can take such a name.
 pub const WAREHOUSE_BUCKET_SUFFIX: &str = "--table-s3";
 
+/// The request extension S3 Tables attaches to the ONE in-process call it makes to
+/// create the bucket behind a table's warehouse location, and which Amazon S3's
+/// `CreateBucket` requires before it creates a bucket under
+/// [`WAREHOUSE_BUCKET_SUFFIX`].
+///
+/// A dedicated marker rather than "the call came in-process": other services
+/// forward CLIENT-chosen bucket names to Amazon S3 over the same transport (a
+/// CloudFormation `AWS::S3::Bucket`, say), so arriving in-process says nothing
+/// about who chose the name. An HTTP extension never travels over the wire, and
+/// only `crate::service::warehouse_files` attaches this one.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WarehouseBucketProvisioning;
+
 /// The warehouse location of a table: the S3 location its data and metadata are
 /// written under, named for the table's own id.
 pub fn warehouse_location(table_id: &str) -> String {
